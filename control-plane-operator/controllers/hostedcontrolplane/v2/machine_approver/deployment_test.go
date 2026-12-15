@@ -1,26 +1,33 @@
 package machineapprover
 
 import (
+	"strings"
 	"testing"
 
 	. "github.com/onsi/gomega"
 
 	hyperv1 "github.com/openshift/hypershift/api/hypershift/v1beta1"
+	"github.com/openshift/hypershift/support/api"
 	component "github.com/openshift/hypershift/support/controlplane-component"
+	"github.com/openshift/hypershift/support/testutil"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestAdaptDeployment(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name              string
-		namespace         string
-		initialContainers []corev1.Container
-		validate          func(*testing.T, *appsv1.Deployment)
+		name                  string
+		namespace             string
+		releaseVersion        string
+		initialContainers     []corev1.Container
+		expectCurvePreference bool
+		validate              func(*testing.T, *appsv1.Deployment)
 	}{
 		{
 			name:      "When deployment has machine-approver container, it should add machine-namespace arg",
@@ -137,12 +144,53 @@ func TestAdaptDeployment(t *testing.T) {
 				g.Expect(container.Args).To(ContainElement("--machine-namespace=test-namespace-with-dashes_and_underscores"))
 			},
 		},
+		{
+			name:           "When release does not support TLS groups it should not add curve preferences",
+			namespace:      "test-namespace",
+			releaseVersion: "5.0.5",
+			initialContainers: []corev1.Container{
+				{
+					Name: ComponentName,
+				},
+			},
+			validate: func(t *testing.T, deployment *appsv1.Deployment) {
+				g := NewWithT(t)
+				container := deployment.Spec.Template.Spec.Containers[0]
+				g.Expect(container.Args).ToNot(ContainElement(MatchRegexp("^--tls-curve-preferences=")))
+			},
+		},
+		{
+			name:           "When release supports TLS groups and feature gate is enabled it should add curve preferences",
+			namespace:      "test-namespace",
+			releaseVersion: "5.1.0",
+			initialContainers: []corev1.Container{
+				{
+					Name: ComponentName,
+				},
+			},
+			expectCurvePreference: true,
+			validate: func(t *testing.T, deployment *appsv1.Deployment) {
+				g := NewWithT(t)
+				container := deployment.Spec.Template.Spec.Containers[0]
+				var curvePreferenceArg string
+				for _, arg := range container.Args {
+					if strings.HasPrefix(arg, "--tls-curve-preferences=") {
+						curvePreferenceArg = arg
+					}
+				}
+				g.Expect(curvePreferenceArg).ToNot(BeEmpty())
+			},
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
+			releaseVersion := tc.releaseVersion
+			if releaseVersion == "" {
+				releaseVersion = "5.0.0"
+			}
 
 			hcp := &hyperv1.HostedControlPlane{
 				ObjectMeta: metav1.ObjectMeta{
@@ -171,7 +219,31 @@ func TestAdaptDeployment(t *testing.T) {
 			}
 
 			cpContext := component.WorkloadContext{
-				HCP: hcp,
+				Context:              t.Context(),
+				Client:               crfake.NewClientBuilder().WithScheme(api.Scheme).Build(),
+				HCP:                  hcp,
+				ReleaseImageProvider: testutil.FakeImageProvider(testutil.WithVersion(releaseVersion)),
+			}
+
+			if tc.expectCurvePreference {
+				featureGate := &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "feature-gate",
+						Namespace: tc.namespace,
+					},
+					Data: map[string]string{
+						"feature-gate.yaml": `apiVersion: config.openshift.io/v1
+kind: FeatureGate
+metadata:
+  name: cluster
+status:
+  featureGates:
+  - enabled:
+    - name: TLSGroupPreferences
+`,
+					},
+				}
+				cpContext.Client = crfake.NewClientBuilder().WithScheme(api.Scheme).WithObjects(featureGate).Build()
 			}
 
 			err := adaptDeployment(cpContext, deployment)
