@@ -1,10 +1,12 @@
 package machineapprover
 
 import (
+	"crypto/tls"
 	"fmt"
 	"strconv"
 	"strings"
 
+	"github.com/blang/semver"
 	"github.com/openshift/hypershift/support/config"
 	component "github.com/openshift/hypershift/support/controlplane-component"
 	"github.com/openshift/hypershift/support/podspec"
@@ -22,10 +24,27 @@ func adaptDeployment(cpContext component.WorkloadContext, deployment *appsv1.Dep
 		return err
 	}
 
-	// Curve preferences are supported by machine-approver, but not all TLSArgs consumers.
-	curveIDs, err := config.CurvePreferences(cpContext, profile)
+	payloadVersion, err := semver.Parse(cpContext.ReleaseImageProvider.Version())
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to parse release image version: %w", err)
+	}
+
+	applyTLSGroups := false
+	if config.VersionSupportsTLSGroups(payloadVersion) {
+		applyTLSGroups, err = config.TLSGroupsFeatureGateEnabled(
+			cpContext.Context, cpContext.Client, cpContext.HCP.Namespace,
+		)
+		if err != nil {
+			return fmt.Errorf("failed to check TLS groups feature gate: %w", err)
+		}
+	}
+
+	curveIDs := []tls.CurveID{}
+	if applyTLSGroups {
+		curveIDs, err = config.CurvePreferences(cpContext, profile)
+		if err != nil {
+			return err
+		}
 	}
 	if len(curveIDs) > 0 {
 		curvePreferences := make([]string, 0, len(curveIDs))
